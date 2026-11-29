@@ -4,4 +4,3 @@ metadata:
   name: {{ .Release.Name }}-cm
 data:
   FLASK_PORT: "{{ .Values.port }}"
-  GUNICORN_WORKERS: "{{ .Values.workers }}"

@@ -1,0 +1,12 @@
+# dev: CI renders this into systems/hr/dev/end-to-end-devops-project.yaml in the GitOps repo
+# (the image and tag are passed by CI with --set)
+replicas: 5
+ingress:
+  host: dev.devops.local
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi

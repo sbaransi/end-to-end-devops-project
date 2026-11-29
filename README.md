@@ -18,9 +18,9 @@ flowchart LR
     dev[Developer] -->|git push| code[GitHub: code repo, branch dev]
     code --> gha[GitHub Actions]
     gha -->|docker push :gha-RUN_NUMBER| hub[Docker Hub]
-    gha -->|commit new dev tag| gitops[GitHub: GitOps repo, branch main]
-    gitops --> argocd[Argo CD ApplicationSet]
-    argocd --> k8s[Kubernetes: dev / qa / prd]
+    gha -->|helm template, commit systems/hr/dev/APP.yaml| gitops[GitHub: GitOps repo, branch main]
+    gitops --> argocd[Argo CD ApplicationSet systems-manifests]
+    argocd --> k8s[Kubernetes: namespace hr]
     hub -->|image pull| k8s
     k8s --> ingress[NGINX Ingress on port 8080]
 ```
@@ -35,7 +35,8 @@ flowchart LR
 | `Dockerfile` | Multi-stage image for the app |
 | `.github/workflows/ci.yml` | CI pipeline (GitHub Actions), the active one |
 | `Jenkinsfile` | Previous CI pipeline (Jenkins), kept for reference, no longer used |
-| `helmchart/` | Helm chart for the manual Helm deploy |
+| `helmchart/` | Helm chart. CI renders it with `helm template` into the GitOps repo. Also used for the manual Helm deploy |
+| `helmchart/values-dev.yaml`, `values-qa.yaml`, `values-prd.yaml` | Per-environment settings: replicas, CPU/memory, ingress host |
 | Terraform | In its own repository: <https://github.com/sbaransi/end-to-end-devops-terraform> (builder EC2, SSH key, security group, Docker via user-data) |
 | `jenkins-custom/` | Jenkins controller image and Helm values (previous CI) |
 | `jenkins-agent-custom/` | Jenkins build agent image (previous CI) |
@@ -102,12 +103,31 @@ Results: <https://github.com/sbaransi/end-to-end-devops-project/actions>
 | Security Scan (Bandit) | Looks for security problems in `app.py` |
 | Unit Tests (Pytest) | Runs the tests. Starts only when both checks passed |
 | Build and push Docker image | Builds the image and pushes `sammybaransi537/end-to-end-devops-project:gha-<run number>` and `:latest` |
-| Update GitOps repository | Sets `tag:` in `end-to-end-devops-project/dev/values.yaml` of the GitOps repo to `gha-<run number>`, commits as "GitHub Actions" and pushes to `main`. If the tag is already set (a re-run), it skips the commit |
+| Update GitOps repository | Checks out this repo and the GitOps repo, installs Helm, renders the chart with `helm template` into `systems/hr/dev/end-to-end-devops-project.yaml` of the GitOps repo, commits as "GitHub Actions" and pushes to `main`. If the file did not change (a re-run), it skips the commit |
 
 Image tags start with `gha-` so they never clash with the old Jenkins tags (`1`, `2`, ... `8`).
 
-After the last job, Argo CD sees the new tag in the GitOps repository and rolls out the dev environment
-(about 3 minutes, or click **Refresh** in Argo CD). qa and prd are promoted by hand with a pull request in the GitOps repo.
+### How CI updates the GitOps repository
+
+The GitOps repository holds **plain Kubernetes manifests**, not Helm values. CI turns the chart into
+manifests with `helm template` (the same command works on your laptop):
+
+```bash
+helm template end-to-end-devops-project ./helmchart \
+  -f helmchart/values-dev.yaml \
+  --set image=sammybaransi537/end-to-end-devops-project \
+  --set tag=gha-<run number> \
+  > ../end-to-end-devops-gitops/systems/hr/dev/end-to-end-devops-project.yaml
+```
+
+- `end-to-end-devops-project` is the release name (`APP_NAME`), so the objects are called
+  `end-to-end-devops-project-deploy`, `-svc`, `-cm` and `-ingress`.
+- `hr` is the department (`DEPARTMENT`). Argo CD deploys the file into the namespace `hr`.
+- `values-dev.yaml` holds the dev settings. The image and tag come from `--set`.
+
+After the last job, Argo CD sees the changed file and rolls out dev
+(about 3 minutes, or click **Refresh** in Argo CD). qa and prd are promoted by hand with a pull request in the GitOps repo
+(see its README).
 
 ### GitHub Actions secrets
 
@@ -137,8 +157,8 @@ Do not run Jenkins builds any more: Jenkins and GitHub Actions would both change
 | Unit Tests | Runs Pytest |
 | Build Docker Image | `docker build -t end-to-end-devops-project:<build number> .` |
 | Push to Docker Hub | Logs in with Jenkins credentials, pushes `sammybaransi537/end-to-end-devops-project:<build number>` and `:latest` |
-| Update GitOps Repository | Clones the GitOps repo, sets `tag:` in `end-to-end-devops-project/dev/values.yaml` to the build number, commits and pushes to `main` |
-| Post actions | `docker logout` and removal of the local images the build created |
+| Update GitOps Repository | Clones the GitOps repo, renders the chart with `helm template` (`-f helmchart/values-dev.yaml`, image and build number with `--set`) into `systems/hr/dev/end-to-end-devops-project.yaml`, commits and pushes to `main`. Skips the commit if nothing changed |
+| Post actions | Slack message to `#devops` on success or failure, `docker logout` and removal of the local images the build created |
 
 The Docker Hub username is not written in the Jenkinsfile. It comes from the `dockerhub-creds` credential.
 
@@ -152,6 +172,24 @@ Create these in **Manage Jenkins → Credentials → System → Global credentia
 | `github-creds` | Username with password | `sbaransi` | GitHub fine-grained token for `end-to-end-devops-gitops` only, **Contents: Read and write** |
 
 Jenkins shows both tokens as `****` in the build log.
+
+### Slack notifications
+
+At the end of every build Jenkins posts to the Slack channel `#devops` with `slackSend`:
+`SUCCESS` (green) or `FAILED` (red), the job name, the build number and a link to the build.
+
+What Jenkins needs for this to work:
+
+1. **Plugin**: install **Slack Notification** (Manage Jenkins → Plugins → Available plugins).
+2. **Slack app**: in your Slack workspace, add the **Jenkins CI** app (or a Slack app with a bot token,
+   scope `chat:write`) and invite it to `#devops` (`/invite @Jenkins` in the channel).
+   Slack shows the **workspace** name (the part before `.slack.com`) and a **token**.
+3. **Credential**: Manage Jenkins → Credentials → Global → Add credentials, kind **Secret text**,
+   Secret = the Slack token, ID for example `slack-token`. Never put the token in Git.
+4. **System settings**: Manage Jenkins → System → **Slack**: Workspace = your workspace name,
+   Credential = `slack-token`, Default channel = `#devops`. Click **Test Connection**.
+
+If the plugin is missing, the pipeline fails with `No such DSL method 'slackSend'`.
 
 ### Jenkins job
 
@@ -252,7 +290,8 @@ kubectl port-forward -n jenkins svc/jenkins 8082:8080
 kubectl exec -n jenkins -c jenkins jenkins-0 -- cat /run/secrets/additional/chart-admin-password && echo
 ```
 
-The agent image adds the `jenkins` user to group id 1001, the group that owns `/var/run/docker.sock` on this machine. Check yours with `getent group docker`.
+The agent image also installs Helm (for `helm template` in the GitOps stage).
+It adds the `jenkins` user to group id 1001, the group that owns `/var/run/docker.sock` on this machine. Check yours with `getent group docker`.
 
 ### 4. Argo CD
 
@@ -260,7 +299,7 @@ The agent image adds the `jenkins` user to group id 1001, the group that owns `/
 kubectl create namespace argocd
 kubectl apply --server-side -n argocd \
   -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.5.3/manifests/install.yaml
-kubectl apply -f ../end-to-end-devops-gitops/applicationsets/flask-applicationset.yaml
+kubectl apply -f ../end-to-end-devops-gitops/ApplicationSet/systems-manifests.yaml
 ```
 
 `--server-side` is needed because the ApplicationSet CRD is too large for a normal `kubectl apply`.
@@ -291,8 +330,8 @@ curl -H "Host: devops.local" http://127.0.0.1:8080/health
 ## Testing the deployed environments
 
 ```bash
-kubectl get applications -n argocd
-kubectl get deploy,pods,svc,endpoints,ingress -n dev
+kubectl get applications -n argocd        # hr-dev-end-to-end-devops-project
+kubectl get deploy,pods,svc,endpoints,ingress -n hr
 curl -H "Host: dev.devops.local" http://127.0.0.1:8080/
 curl -H "Host: dev.devops.local" http://127.0.0.1:8080/health
 ```
@@ -381,7 +420,7 @@ Not done: a prune test (deleting a manifest from Git).
 - GitHub Actions: run graph with all 5 jobs green
 - GitHub Actions: secrets page (names only, values are hidden)
 - Docker Hub: repository tags page
-- GitHub: GitOps commit "Update dev image tag to gha-N" by GitHub Actions
-- Argo CD: the three applications Synced and Healthy
-- Terminal: `kubectl get deploy,pods,svc,endpoints,ingress -n dev`
+- GitHub: GitOps commit "Deploy end-to-end-devops-project:gha-N to hr/dev" by GitHub Actions
+- Argo CD: the application `hr-dev-end-to-end-devops-project` Synced and Healthy
+- Terminal: `kubectl get deploy,pods,svc,endpoints,ingress -n hr`
 - Browser: <http://dev.devops.local:8080/health>
