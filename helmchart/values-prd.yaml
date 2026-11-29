@@ -1,0 +1,11 @@
+# prd: rendered by hand into systems/hr/prd/end-to-end-devops-project.yaml when promoting
+replicas: 3
+ingress:
+  host: prd.devops.local
+resources:
+  requests:
+    cpu: 200m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi

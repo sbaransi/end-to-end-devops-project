@@ -9,6 +9,9 @@ pipeline {
     environment {
         IMAGE_NAME = 'end-to-end-devops-project'
         IMAGE_TAG  = "${BUILD_NUMBER}"
+        // GitOps file: systems/<DEPARTMENT>/dev/<APP_NAME>.yaml
+        APP_NAME   = 'end-to-end-devops-project'
+        DEPARTMENT = 'hr'
         // Docker Hub username and access token from Jenkins Credentials
         DOCKERHUB_CREDS = credentials('dockerhub-creds')
     }
@@ -73,13 +76,26 @@ pipeline {
             steps {
                 withCredentials([usernamePassword(credentialsId: 'github-creds', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
                     sh '''
+                        set -e
+                        rm -rf gitops
                         git clone https://$GIT_USER:$GIT_TOKEN@github.com/sbaransi/end-to-end-devops-gitops.git gitops
                         cd gitops
-                        sed -i "s/^tag: .*/tag: '$IMAGE_TAG'/" end-to-end-devops-project/dev/values.yaml
+                        GITOPS_FILE=systems/$DEPARTMENT/dev/$APP_NAME.yaml
+                        mkdir -p systems/$DEPARTMENT/dev
+                        # Render the chart into plain Kubernetes manifests for dev
+                        helm template $APP_NAME ../helmchart \
+                            -f ../helmchart/values-dev.yaml \
+                            --set image=$DOCKERHUB_CREDS_USR/$IMAGE_NAME \
+                            --set tag=$IMAGE_TAG \
+                            > $GITOPS_FILE
                         git config user.name "Jenkins CI"
                         git config user.email "jenkins@localhost"
-                        git add end-to-end-devops-project/dev/values.yaml
-                        git commit -m "Update dev image tag to $IMAGE_TAG"
+                        git add $GITOPS_FILE
+                        if git diff --cached --quiet; then
+                            echo "No changes in $GITOPS_FILE - nothing to deploy"
+                            exit 0
+                        fi
+                        git commit -m "Deploy $IMAGE_NAME:$IMAGE_TAG to $DEPARTMENT/dev (build $BUILD_NUMBER)"
                         git push origin main
                     '''
                 }
@@ -90,9 +106,14 @@ pipeline {
     post {
         success {
             echo 'Pipeline completed successfully!'
+            // Needs the Slack Notification plugin (see README, "Slack notifications")
+            slackSend(channel: '#devops', color: 'good',
+                message: "SUCCESS: ${env.JOB_NAME} #${env.BUILD_NUMBER} (${env.BUILD_URL})")
         }
         failure {
             echo 'Pipeline failed! Check logs for details.'
+            slackSend(channel: '#devops', color: 'danger',
+                message: "FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER} (${env.BUILD_URL})")
         }
         always {
             sh 'docker logout || true'
