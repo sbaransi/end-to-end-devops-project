@@ -2,7 +2,7 @@ replicas: 2
 image: sammybaransi537/end-to-end-devops-project
 tag: latest
 port: 5001
-workers: 2
+resources: {}
 
 ingress:
   className: nginx

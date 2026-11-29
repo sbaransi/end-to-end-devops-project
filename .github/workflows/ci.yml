@@ -1,7 +1,7 @@
 # CI pipeline with GitHub Actions (replaces the Jenkinsfile).
 # Runs on GitHub's servers on every push to the dev branch, or by hand from the Actions tab.
 # Same steps as Jenkins: lint + security scan in parallel, tests, Docker build,
-# push to Docker Hub, then update the dev image tag in the GitOps repository.
+# push to Docker Hub, then render the Helm chart (helm template) into the GitOps repository.
 # Argo CD then deploys the new image (CD stays the same).
 
 name: CI
@@ -15,6 +15,9 @@ env:
   IMAGE_NAME: end-to-end-devops-project
   # "gha-<run number>", so tags never clash with the old Jenkins tags (1, 2, 3 ...)
   IMAGE_TAG: gha-${{ github.run_number }}
+  # GitOps file: systems/<DEPARTMENT>/dev/<APP_NAME>.yaml
+  APP_NAME: end-to-end-devops-project
+  DEPARTMENT: hr
 
 jobs:
   # ---- These two jobs run at the same time (in parallel) ----
@@ -78,22 +81,38 @@ jobs:
     needs: build-push
     runs-on: ubuntu-latest
     steps:
+      - name: Check out this repository (for the Helm chart)
+        uses: actions/checkout@v4
+        with:
+          path: app
       - name: Check out the GitOps repository
         uses: actions/checkout@v4
         with:
           repository: sbaransi/end-to-end-devops-gitops
           ref: main
           token: ${{ secrets.GITOPS_TOKEN }}
-      - name: Set the new dev image tag
+          path: gitops
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+      - name: Render the chart into the dev manifests file
+        working-directory: gitops
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
-          sed -i "s/^tag: .*/tag: '${IMAGE_TAG}'/" end-to-end-devops-project/dev/values.yaml
+          GITOPS_FILE="systems/${DEPARTMENT}/dev/${APP_NAME}.yaml"
+          mkdir -p "systems/${DEPARTMENT}/dev"
+          helm template "${APP_NAME}" ../app/helmchart \
+            -f ../app/helmchart/values-dev.yaml \
+            --set image="${DOCKERHUB_USERNAME}/${IMAGE_NAME}" \
+            --set tag="${IMAGE_TAG}" \
+            > "${GITOPS_FILE}"
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
-          git add end-to-end-devops-project/dev/values.yaml
+          git add "${GITOPS_FILE}"
           if git diff --cached --quiet; then
-            echo "dev already uses ${IMAGE_TAG} - nothing to update"
+            echo "No changes in ${GITOPS_FILE} - nothing to deploy"
             exit 0
           fi
-          git commit -m "Update dev image tag to ${IMAGE_TAG}"
+          git commit -m "Deploy ${IMAGE_NAME}:${IMAGE_TAG} to ${DEPARTMENT}/dev"
           git pull --rebase origin main
           git push origin main
